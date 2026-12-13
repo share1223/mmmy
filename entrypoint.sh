@@ -1,21 +1,19 @@
 #!/bin/sh
 set -eu
 
-PORT="${PORT:-8080}"
+PORT="${PORT:-3000}"
 WS_PATH="${WS_PATH:-/ws}"
 
 if [ -z "${UUID:-}" ]; then
   echo "ERROR: UUID environment variable is not set." >&2
-  echo "Set UUID (and ideally a random WS_PATH) in NexaCloud > Environment Variables." >&2
+  echo "Set UUID (and ideally a random WS_PATH) in Koyeb > Environment Variables." >&2
   exit 1
 fi
 
-# --- Xray config: VLESS over XHTTP, loopback only ---
-# TLS is terminated by NexaCloud at the public HTTPS domain, so the
-# container itself speaks plain HTTP on $PORT. XHTTP packet-up is
-# used instead of WebSocket: the platform edge (Cloudflare + Caddy)
-# let plain requests through to Xray but WebSocket upgrades hung
-# with no 101 response, while packet-up is ordinary HTTP POST/GET.
+# --- Xray 配置：VLESS over XHTTP，仅监听回环 ---
+# TLS 由 Koyeb 边缘在 *.koyeb.app 域名处终止，容器内只讲普通 HTTP。
+# XHTTP packet-up 走普通 HTTP 请求，无 WebSocket 升级，
+# 能穿过 Koyeb 的边缘代理而不被 101 握手卡住。
 cat > /tmp/xray.json <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -41,15 +39,30 @@ cat > /tmp/xray.json <<EOF
 }
 EOF
 
-# --- nginx: public entry on $PORT ---
-# Exact WS path -> Xray; everything else -> a plain static page,
-# so health checks and casual visits get a normal 200.
+# --- nginx：公网入口 ---
+# 容器以非 root 或受限 root 身份运行，所有可写路径必须放 /tmp。
+# 拼出监听端口列表：$PORT 必听，另补 3000/8000/8080 兜底，
+# 但要先去重——否则 nginx -t 会报 duplicate listen options 直接挂掉。
+LISTEN=""
+add_port() {
+  case " $LISTEN " in
+    *" $1 "*) ;;
+    *) LISTEN="$LISTEN $1" ;;
+  esac
+}
+add_port "${PORT}"
+add_port 3000
+add_port 8000
+add_port 8080
+
+LISTEN_BLOCK=""
+for p in $LISTEN; do
+  LISTEN_BLOCK="${LISTEN_BLOCK}    listen 0.0.0.0:${p};
+"
+done
+echo "Will listen on ports:${LISTEN}"
+
 cat > /tmp/nginx.conf <<EOF
-# The platform runs the container as root with dropped capabilities
-# (no CAP_CHOWN/CAP_SETUID, /run not writable). Alpine nginx defaults
-# its worker to user "nginx" (uid 100) and dies chowning temp dirs
-# to it; "user root" keeps the worker as the master user instead.
-# Every path nginx writes to must live under /tmp.
 user root;
 worker_processes 1;
 pid /tmp/nginx.pid;
@@ -67,24 +80,23 @@ http {
   scgi_temp_path /tmp/scgi;
 
   server {
-    listen 0.0.0.0:${PORT};
-    # Fixed loopback port so an optional Cloudflare Tunnel has a
-    # stable origin regardless of the $PORT the platform injects.
-    listen 127.0.0.1:18080;
-    server_name _;
+${LISTEN_BLOCK}    server_name _;
 
-    # Prefix match: XHTTP requests go to ${WS_PATH} and sub-paths.
+    # XHTTP 请求走秘密路径
     location ${WS_PATH} {
       proxy_pass http://127.0.0.1:10000;
       proxy_http_version 1.1;
       proxy_set_header Host \$host;
       proxy_set_header X-Real-IP \$remote_addr;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto \$scheme;
       proxy_buffering off;
       proxy_request_buffering off;
       proxy_read_timeout 86400s;
       proxy_send_timeout 86400s;
     }
 
+    # 其余请求回落到静态页，兼作平台健康检查
     location / {
       root /var/www/html;
       index index.html;
@@ -105,37 +117,15 @@ XRAY_PID=$!
 nginx -c /tmp/nginx.conf -e /dev/stderr -g 'daemon off;' &
 NGINX_PID=$!
 
-# Optional: Cloudflare Tunnel (named tunnel only). Set TUNNEL_TOKEN
-# and point the tunnel's public hostname at http://127.0.0.1:18080.
-# Without the token this does nothing; the NexaCloud HTTPS domain
-# already reaches the same nginx.
-CF_PID=""
-if [ -n "${TUNNEL_TOKEN:-}" ]; then
-  if ! command -v cloudflared >/dev/null 2>&1; then
-    echo "Downloading cloudflared (not baked into the image)..."
-    curl -fsSL -o /tmp/cloudflared \
-      https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-    chmod +x /tmp/cloudflared
-    PATH="/tmp:${PATH}"
-  fi
-  cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" &
-  CF_PID=$!
-  echo "Cloudflare Tunnel enabled (origin http://127.0.0.1:18080)"
-fi
+trap 'kill ${XRAY_PID} ${NGINX_PID} 2>/dev/null || true; exit 0' TERM INT
 
-trap 'kill ${XRAY_PID} ${NGINX_PID} ${CF_PID} 2>/dev/null || true; exit 0' TERM INT
+echo "Listening on 0.0.0.0:${PORT}, XHTTP path ${WS_PATH}"
 
-echo "Listening on 0.0.0.0:${PORT}, WS path ${WS_PATH}"
-
-# If any process dies, exit so the platform restarts the container
-# instead of serving the static page with a dead proxy behind it.
+# 任一进程退出则整体退出，让平台重启，避免留下"静态页正常但代理已死"的假活
 while kill -0 "${XRAY_PID}" 2>/dev/null && kill -0 "${NGINX_PID}" 2>/dev/null; do
-  if [ -n "${CF_PID}" ] && ! kill -0 "${CF_PID}" 2>/dev/null; then
-    break
-  fi
   sleep 5
 done
 
-echo "ERROR: xray, nginx or cloudflared exited; shutting down." >&2
-kill "${XRAY_PID}" "${NGINX_PID}" ${CF_PID} 2>/dev/null || true
+echo "ERROR: xray or nginx exited; shutting down." >&2
+kill "${XRAY_PID}" "${NGINX_PID}" 2>/dev/null || true
 exit 1

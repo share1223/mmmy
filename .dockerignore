@@ -1,2 +1,5 @@
 deploy.env
 .git
+__pycache__
+selfcheck.py
+README.md

@@ -1,0 +1,7 @@
+# Hostless app config
+# Built from the root Dockerfile; the container listens on $PORT.
+services:
+  web:
+    build:
+      dockerfile: Dockerfile
+    port: 3000

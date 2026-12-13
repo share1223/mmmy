@@ -1,3 +1,2 @@
-# 勿提交真实密钥
-.env
 deploy.env
+__pycache__/

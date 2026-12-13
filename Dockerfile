@@ -1,8 +1,18 @@
+# syntax=docker/dockerfile:1
+# Hostless.cloud 专用镜像：Alpine + Xray-core（VLESS + XHTTP packet-up）
+#
+# Hostless 免费档特性（2026-12 核实）：
+#   · 不绑卡、永不休眠、无冷启动、无执行超时   ← 关键，不需要额外保活
+#   · 0.3 vCPU / 512 MiB RAM / 512 MiB 存储（账号级共享池）
+#   · 自动分配 *.hostless.app 子域名 + 免费 TLS
+#   · 从 Git 仓库 + Dockerfile 部署
+#
+# 说明：
+#   1. Hostless 注入监听端口到 $PORT，容器必须监听它
+#   2. TLS 由 Hostless 边缘终止，容器内只说普通 HTTP
+#   3. 环境变量在 Hostless 控制台设置，运行时直接可读，无需 ARG 转换
 FROM alpine:3.20
 
-# cloudflared is NOT baked in: it adds ~39MB to the image and the
-# platform uploads the whole image on every deploy. entrypoint.sh
-# downloads it at startup only when TUNNEL_TOKEN is set.
 RUN apk add --no-cache ca-certificates curl unzip nginx \
     && curl -fsSL -o /tmp/xray.zip \
        https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
@@ -11,26 +21,12 @@ RUN apk add --no-cache ca-certificates curl unzip nginx \
     && rm -f /tmp/xray.zip \
     && mkdir -p /run/nginx /var/www/html
 
-# NexaCloud 只把环境变量以 --build-arg 的形式注入，且只会注入
-# Dockerfile 里用 ARG 声明过的名字。这里显式声明并转为 ENV，
-# 让 entrypoint.sh 在运行时能读到 UUID / WS_PATH。
-ARG UUID=""
-ARG WS_PATH="/ws"
-ARG TUNNEL_TOKEN=""
-ENV UUID=${UUID} \
-    WS_PATH=${WS_PATH} \
-    TUNNEL_TOKEN=${TUNNEL_TOKEN}
-
 COPY index.html /var/www/html/index.html
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-# NexaCloud injects $PORT; 8080 is only a local default.
-ENV PORT=8080
-EXPOSE 8080
+ENV PORT=3000
+EXPOSE 3000
 
-# 构建期自检：没有 UUID 就在构建时失败，而不是运行时无限重启
-RUN if [ -z "${UUID}" ]; then echo "ERROR: UUID build-arg is empty"; exit 1; fi \
-    && echo "build ok: WS_PATH=${WS_PATH}"
-
+# UUID 在运行时由 Hostless 注入，entrypoint.sh 负责校验并 fail fast
 CMD ["/entrypoint.sh"]
